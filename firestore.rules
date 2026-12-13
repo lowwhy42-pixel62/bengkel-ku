@@ -1,0 +1,107 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Peran dari email akun Firebase Auth:
+    //  admin/kasir  → daftar email di bawah
+    //  member       → <nomor hp>@member.bengkelku.app (mendaftar sendiri, perlu ditautkan admin)
+    function signedIn() { return request.auth != null; }
+    function isAdmin()  { return signedIn() && request.auth.token.email in ['admin@bengkelku.app']; }
+    function isKasir()  { return signedIn() && request.auth.token.email in ['kasir@bengkelku.app']; }
+    function isMember() { return signedIn() && request.auth.token.email.matches('.*@member[.]bengkelku[.]app'); }
+    function staff()    { return isAdmin() || isKasir(); }
+    function onlyChanges(keys) { return request.resource.data.diff(resource.data).affectedKeys().hasOnly(keys); }
+
+    // Member yang sudah diverifikasi admin (punya pelangganId)
+    function meDoc() { return get(/databases/$(database)/documents/members/$(request.auth.uid)).data; }
+    function linked() { return isMember() && exists(/databases/$(database)/documents/members/$(request.auth.uid))
+                        && meDoc().status == 'aktif' && 'pelangganId' in meDoc(); }
+    function myPel() { return get(/databases/$(database)/documents/pelanggan/$(meDoc().pelangganId)).data; }
+
+    function validTrx() { let d = request.resource.data; return d.total == d.sub - d.diskon && d.bayar >= d.total; }
+
+    // Info bengkel boleh dibaca publik (untuk dashboard awal sebelum login)
+    match /config/profil { allow read: if true; allow write: if isAdmin(); }
+    match /config/{id}   { allow read: if staff(); allow write: if isAdmin(); }
+
+    // Pendaftaran member: akun mendaftar sendiri, admin yang memverifikasi/menautkan
+    match /members/{uid} {
+      allow read: if isAdmin() || (signedIn() && request.auth.uid == uid);
+      allow create: if isMember() && request.auth.uid == uid
+                    && request.resource.data.keys().hasOnly(['nama', 'hp', 'status', 'ts'])
+                    && request.resource.data.status == 'menunggu'
+                    && request.resource.data.nama is string && request.resource.data.nama.size() <= 60
+                    && request.resource.data.hp is string && request.resource.data.hp.size() <= 16;
+      allow update, delete: if isAdmin();
+    }
+
+    match /pelanggan/{id} {
+      allow read: if staff();
+      allow read: if linked() && meDoc().pelangganId == id;
+      allow write: if isAdmin();
+    }
+    match /kendaraan/{id} {
+      allow read: if isAdmin();
+      allow read: if linked() && resource.data.pemilik == myPel().nama;
+      allow write: if isAdmin();
+    }
+    match /mekanik/{id} { allow read: if isAdmin(); allow write: if isAdmin(); }
+
+    // Item: daftar jasa boleh dilihat publik; kasir hanya boleh MENGURANGI stok
+    match /items/{id} {
+      allow read: if staff();
+      allow read: if resource.data.jenis == 'jasa';
+      allow write: if isAdmin();
+      allow update: if isKasir() && onlyChanges(['stok'])
+                    && request.resource.data.stok >= 0
+                    && request.resource.data.stok <= resource.data.stok;
+    }
+
+    // Servis: kasir hanya boleh mengubah status menjadi 'diambil'; member hanya membaca miliknya
+    match /servis/{id} {
+      allow read: if staff();
+      allow read: if linked() && resource.data.pelanggan == myPel().nama;
+      allow write: if isAdmin();
+      allow update: if isKasir() && onlyChanges(['status']) && request.resource.data.status == 'diambil';
+      // Kasir membuka antrean servis dari booking yang datang (hanya status antri, tanpa tindakan/suku cadang)
+      allow create: if isKasir() && request.resource.data.status == 'menunggu'
+                    && request.resource.data.tindakan.size() == 0 && request.resource.data.parts.size() == 0;
+    }
+
+    // Transaksi & mutasi
+    match /trx/{id} {
+      allow read: if staff();
+      allow read: if linked() && resource.data.pelanggan == myPel().nama;
+      allow create: if staff() && validTrx();
+      allow update, delete: if isAdmin();
+    }
+    match /mutasi/{id} {
+      allow read: if isAdmin();
+      allow create: if staff();
+      allow update, delete: if isAdmin();
+    }
+
+    // Booking servis: dikirim member/pengunjung dari aplikasi, dibaca & ditangani kasir/admin (tanpa WhatsApp)
+    match /booking/{id} {
+      allow read: if isKasir();
+      allow read: if isMember() && resource.data.uid == request.auth.uid;
+      allow create: if request.resource.data.keys().hasOnly(['nama', 'hp', 'plat', 'jasa', 'keluhan', 'tgl', 'jam', 'status', 'ts', 'uid'])
+                    && request.resource.data.status == 'baru'
+                    && request.resource.data.uid == (request.auth == null ? '' : request.auth.uid)
+                    && request.resource.data.nama is string && request.resource.data.nama.size() > 0 && request.resource.data.nama.size() <= 60
+                    && request.resource.data.hp is string && request.resource.data.hp.size() >= 9 && request.resource.data.hp.size() <= 16
+                    && request.resource.data.plat is string && request.resource.data.plat.size() > 0 && request.resource.data.plat.size() <= 40
+                    && request.resource.data.jasa is string && request.resource.data.jasa.size() <= 80
+                    && request.resource.data.keluhan is string && request.resource.data.keluhan.size() <= 200
+                    && request.resource.data.tgl is string && request.resource.data.tgl.size() == 10
+                    && request.resource.data.jam is string && request.resource.data.jam.size() <= 5
+                    && request.resource.data.ts is number;
+      allow update: if isKasir() && onlyChanges(['status', 'servisId']) && request.resource.data.status in ['dikonfirmasi', 'ditolak', 'datang', 'selesai'];
+      allow delete: if isAdmin();
+    }
+
+    match /counters/{id} { allow read, write: if staff(); }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}
